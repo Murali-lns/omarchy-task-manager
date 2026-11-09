@@ -10,7 +10,6 @@ sends the signal through that descriptor so a recycled PID cannot be ended.
 
 from __future__ import annotations
 
-import argparse
 import csv
 import errno
 import io
@@ -391,14 +390,18 @@ def parse_nvidia_query(text: str) -> list:
     return rows
 
 
-def lookup_pci_names(pairs, ids_text: str) -> dict:
+def lookup_pci_names(pairs, ids_text) -> dict:
+    """ids_text is the pci.ids text or an iterable of its lines (an open
+    file), so the live path can stop reading once every name is found."""
     wanted = {(hex_id(vendor), hex_id(device)) for vendor, device in pairs}
     wanted.discard(("", ""))
     found = {}
     if not wanted or not ids_text:
         return found
+    lines = ids_text.splitlines() if isinstance(ids_text, str) else ids_text
     current = ""
-    for line in ids_text.splitlines():
+    for line in lines:
+        line = line.rstrip("\r\n")
         if not line or line[0] == "#":
             continue
         if line[0] != "\t":
@@ -530,13 +533,6 @@ def read_sysfs_cards(drm_root: Path) -> list:
     return cards
 
 
-def read_pci_ids(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-
-
 def default_pci_ids() -> Path:
     for candidate in (Path("/usr/share/hwdata/pci.ids"), Path("/usr/share/misc/pci.ids")):
         if candidate.is_file():
@@ -578,7 +574,15 @@ def read_live_gpus(drm_root: Path, nvidia_runner, pci_ids: Path) -> list:
         for card in cards
         if not is_nvidia_card(card) and card.get("vendor") and card.get("device")
     ]
-    names = lookup_pci_names(pairs, read_pci_ids(pci_ids) if pairs else "")
+    names = {}
+    if pairs:
+        # Stream the 1.6 MB database and stop at the last wanted device
+        # instead of loading and splitting all of it on every bar poll.
+        try:
+            with open(pci_ids, encoding="utf-8", errors="replace") as handle:
+                names = lookup_pci_names(pairs, handle)
+        except OSError:
+            names = {}
     return assemble_gpus(cards, parse_nvidia_query(nvidia_text), names)
 
 
@@ -698,16 +702,20 @@ def user_name(uid, cache: dict) -> str:
     return cache[uid]
 
 
-def read_text(path: Path) -> str:
+def read_text(path) -> str:
+    # Plain open() instead of Path.read_text(): the process walk calls this
+    # thousands of times per poll and pathlib's per-call overhead dominated.
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
     except OSError:
         return ""
 
 
-def read_bytes(path: Path) -> bytes:
+def read_bytes(path) -> bytes:
     try:
-        return path.read_bytes()
+        with open(path, "rb") as handle:
+            return handle.read()
     except OSError:
         return b""
 
@@ -771,17 +779,19 @@ def sample_processes(proc_root: Path) -> dict:
         names = os.listdir(proc_root)
     except OSError:
         return found
+    root = os.fspath(proc_root)
     for name in names:
         if not name.isdigit():
             continue
-        parsed = parse_pid_stat(read_text(proc_root / name / "stat"))
+        base = f"{root}/{name}"
+        parsed = parse_pid_stat(read_text(base + "/stat"))
         if not parsed or parsed["pid"] != int(name):
             continue
         if parsed["flags"] & PF_KTHREAD:
             continue
-        status = parse_status(read_text(proc_root / name / "status"))
-        cmdline = decode_cmdline(read_bytes(proc_root / name / "cmdline"))
-        gpu = read_process_gpu(proc_root / name)
+        status = parse_status(read_text(base + "/status"))
+        cmdline = decode_cmdline(read_bytes(base + "/cmdline"))
+        gpu = read_process_gpu(base)
         found[parsed["pid"]] = {
             "stat": parsed,
             "status": status,
@@ -961,26 +971,38 @@ def note_piece(label: str, mem: int) -> str:
     return f"{label or 'GPU'} {short_bytes(mem)}"
 
 
-def read_process_gpu(proc_dir: Path) -> dict:
+def read_process_gpu(proc_dir) -> dict:
     empty = {"vram": 0, "engines": None, "drivers": []}
-    fd_dir = proc_dir / "fd"
+    base = os.fspath(proc_dir)
+    # Resolve each fd link relative to one open directory handle: a process
+    # walk does this for every open file on the system, so re-resolving
+    # /proc/<pid>/fd for each link was the single largest cost per poll.
     try:
-        names = os.listdir(fd_dir)
+        dir_fd = os.open(base + "/fd", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
         return empty
     records = []
-    for name in names:
-        if len(records) >= FDINFO_READ_CAP or not name.isdigit():
-            continue
+    try:
         try:
-            target = os.readlink(fd_dir / name)
+            names = os.listdir(dir_fd)
         except OSError:
-            continue
-        if "/dev/dri/" not in target:
-            continue
-        parsed = parse_fdinfo_gpu(read_text(proc_dir / "fdinfo" / name))
-        if parsed:
-            records.append(parsed)
+            return empty
+        for name in names:
+            if len(records) >= FDINFO_READ_CAP:
+                break
+            if not name.isdigit():
+                continue
+            try:
+                target = os.readlink(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if "/dev/dri/" not in target:
+                continue
+            parsed = parse_fdinfo_gpu(read_text(f"{base}/fdinfo/{name}"))
+            if parsed:
+                records.append(parsed)
+    finally:
+        os.close(dir_fd)
     if not records:
         return empty
     return accumulate_fdinfo(records)
@@ -1313,7 +1335,11 @@ def default_window_runner():
     return completed.stdout
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser():
+    # Imported here: argparse (and the colour module it loads on Python 3.14)
+    # is the largest import, and the two fixed poll commands never need it.
+    import argparse
+
     parser = argparse.ArgumentParser(description="Task Manager local snapshot and single-PID end.")
     parser.add_argument("command", choices=("snapshot", "end"))
     parser.add_argument("--detail", action="store_true")
@@ -1326,43 +1352,61 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# The shell polls with exactly these argument lists every few seconds. They
+# carry no values to validate, so they skip argparse; any other argument list,
+# including every end request, still goes through the full parser.
+POLL_COMMANDS = {("snapshot",): False, ("snapshot", "--detail"): True}
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if tuple(argv) in POLL_COMMANDS:
+        return snapshot_command(POLL_COMMANDS[tuple(argv)], Path("/proc"), default_state_path())
     args = build_parser().parse_args(argv)
     proc_root = Path(args.proc_root)
     state_path = Path(args.state) if args.state else default_state_path()
     if args.command == "snapshot":
-        titles = read_windows(default_window_runner) if args.detail and str(proc_root) == "/proc" else {}
-        autostart = []
-        if args.detail and str(proc_root) == "/proc":
-            autostart = read_autostart(
-                Path.home() / ".config" / "autostart",
-                Path("/etc/xdg/autostart"),
-            )
-        gpus = []
-        if str(proc_root) == "/proc":
-            try:
-                gpus = read_live_gpus(Path("/sys/class/drm"), default_nvidia_query, default_pci_ids())
-            except OSError:
-                gpus = []
-        nvidia_procs = {}
-        if args.detail and str(proc_root) == "/proc" and any(row.get("vendor") == "nvidia" for row in gpus):
-            try:
-                nvidia_procs = parse_nvidia_pmon(default_nvidia_pmon())
-            except OSError:
-                nvidia_procs = {}
-        payload = collect_snapshot(
-            proc_root,
-            state_path,
-            args.detail,
-            titles,
-            autostart,
-            os.getuid(),
-            time.monotonic(),
-            time.sleep,
-            gpus,
-            nvidia_procs,
+        return snapshot_command(args.detail, proc_root, state_path)
+    return end_command(args, proc_root)
+
+
+def snapshot_command(detail: bool, proc_root: Path, state_path: Path) -> int:
+    live_root = str(proc_root) == "/proc"
+    titles = read_windows(default_window_runner) if detail and live_root else {}
+    autostart = []
+    if detail and live_root:
+        autostart = read_autostart(
+            Path.home() / ".config" / "autostart",
+            Path("/etc/xdg/autostart"),
         )
-        return emit(payload)
+    gpus = []
+    if live_root:
+        try:
+            gpus = read_live_gpus(Path("/sys/class/drm"), default_nvidia_query, default_pci_ids())
+        except OSError:
+            gpus = []
+    nvidia_procs = {}
+    if detail and live_root and any(row.get("vendor") == "nvidia" for row in gpus):
+        try:
+            nvidia_procs = parse_nvidia_pmon(default_nvidia_pmon())
+        except OSError:
+            nvidia_procs = {}
+    payload = collect_snapshot(
+        proc_root,
+        state_path,
+        detail,
+        titles,
+        autostart,
+        os.getuid(),
+        time.monotonic(),
+        time.sleep,
+        gpus,
+        nvidia_procs,
+    )
+    return emit(payload)
+
+
+def end_command(args, proc_root: Path) -> int:
     if args.targets:
         try:
             targets = json.loads(args.targets)

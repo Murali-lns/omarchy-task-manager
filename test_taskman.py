@@ -601,5 +601,84 @@ class OverlaySinkTests(unittest.TestCase):
             self.assertIn("textFormat: Text.PlainText", block)
 
 
+class PollCostTests(unittest.TestCase):
+    """The shell runs a snapshot every 2-4 seconds; these pin the cheap path."""
+
+    ROOT = Path(__file__).resolve().parent
+
+    def run_launcher(self, *args, state):
+        env = dict(os.environ, TASKMAN_STATE_PATH=str(state))
+        return subprocess.run(
+            [sys.executable, "-I", "-S", str(self.ROOT / "bin" / "taskman-run.py"), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_launcher_under_isolated_flags_emits_a_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            completed = self.run_launcher("snapshot", state=Path(tmp) / "sample.json")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertTrue(json.loads(completed.stdout)["ok"])
+
+    def test_poll_commands_skip_argparse_but_other_arguments_do_not(self):
+        probe = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import taskman, io, contextlib\n"
+            "with contextlib.redirect_stdout(io.StringIO()):\n"
+            "    taskman.main(sys.argv[2:])\n"
+            "print('argparse' in sys.modules)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, TASKMAN_STATE_PATH=str(Path(tmp) / "sample.json"))
+            for args, expected in ((["snapshot"], "False"), (["snapshot", "--detail"], "False"),
+                                   (["end", "--pid", "1", "--starttime", "1"], "True")):
+                completed = subprocess.run(
+                    [sys.executable, "-I", "-S", "-c", probe, str(self.ROOT / "bin"), *args],
+                    check=False, capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(completed.stdout.strip().splitlines()[-1], expected, (args, completed.stderr))
+
+    def test_unknown_poll_arguments_are_still_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            completed = self.run_launcher("snapshot", "--bogus", state=Path(tmp) / "sample.json")
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("unrecognized arguments", completed.stderr)
+
+    def test_pci_lookup_streams_and_stops_after_the_last_wanted_name(self):
+        consumed = []
+
+        def lines():
+            for line in ("1002  AMD\n", "\t164c  Lucienne\n", "10de  NVIDIA\n", "\t1f9d  TU117\n"):
+                consumed.append(line)
+                yield line
+
+        names = taskman.lookup_pci_names([("0x1002", "0x164c")], lines())
+        self.assertEqual(names, {("1002", "164c"): "Lucienne"})
+        self.assertEqual(len(consumed), 2)
+        text = "1002  AMD\n\t164c  Lucienne\n"
+        self.assertEqual(taskman.lookup_pci_names([("0x1002", "0x164c")], text), names)
+
+    def test_fd_walk_stops_at_the_fdinfo_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "88"
+            (proc / "fd").mkdir(parents=True)
+            (proc / "fdinfo").mkdir()
+            for fd in range(taskman.FDINFO_READ_CAP + 5):
+                os.symlink("/dev/dri/renderD128", proc / "fd" / str(fd))
+                (proc / "fdinfo" / str(fd)).write_text(
+                    f"drm-driver:\tamdgpu\ndrm-client-id:\t{fd}\ndrm-resident-vram:\t1 KiB\n"
+                )
+            result = taskman.read_process_gpu(proc)
+        self.assertEqual(result["vram"], taskman.FDINFO_READ_CAP * 1024)
+
+    def test_service_starts_the_cached_launcher_with_isolated_flags(self):
+        source = (self.ROOT / "Service.qml").read_text()
+        self.assertIn('Qt.resolvedUrl("bin/taskman-run.py")', source)
+        self.assertIn('readonly property var pythonFlags: ["-I", "-S"]', source)
+        self.assertEqual(source.count("[root.python].concat(root.pythonFlags, [root.script,"), 2)
+        self.assertNotIn("[root.python, root.script", source)
+
+
 if __name__ == "__main__":
     unittest.main()

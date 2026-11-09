@@ -14,7 +14,11 @@ Item {
 
   readonly property string pluginId: (root.manifest && root.manifest.id) || "io.github.murali-lns.task-manager"
   readonly property string python: "/usr/bin/python3"
-  readonly property string script: Qt.resolvedUrl("bin/taskman.py").toString().replace(/^file:\/\//, "")
+  // taskman-run.py imports bin/taskman.py so its bytecode is cached between
+  // polls. -I ignores PYTHON* variables and the user site; -S skips site
+  // packages, which this stdlib-only helper never needs.
+  readonly property string script: Qt.resolvedUrl("bin/taskman-run.py").toString().replace(/^file:\/\//, "")
+  readonly property var pythonFlags: ["-I", "-S"]
 
   property bool detail: false
   property int revision: 0
@@ -71,7 +75,7 @@ Item {
       root.pollQueued = true
       return
     }
-    var cmd = [root.python, root.script, "snapshot"]
+    var cmd = [root.python].concat(root.pythonFlags, [root.script, "snapshot"])
     if (root.detail) cmd.push("--detail")
     pollProcess.command = cmd
     pollProcess.running = true
@@ -122,7 +126,7 @@ Item {
   function requestEnd(pid, starttime, signalName, targets) {
     if (endProcess.running) return "busy"
     var sig = signalName === "KILL" ? "KILL" : "TERM"
-    var cmd = [root.python, root.script, "end", "--signal", sig]
+    var cmd = [root.python].concat(root.pythonFlags, [root.script, "end", "--signal", sig])
     if (targets && targets.length > 0) {
       cmd.push("--targets", JSON.stringify(targets))
     } else {

@@ -70,6 +70,7 @@ None beyond Omarchy and Python 3. `nvidia-smi` and `hyprctl` are optional local 
 | `Service.qml` | One poller shared by the bar and the overlay |
 | `TaskModel.js` | Sort, filter, and formatting |
 | `bin/taskman.py` | `/proc` snapshot, local GPU sample, and confirmed single-PID end |
+| `bin/taskman-run.py` | Entry point the shell runs (`python3 -I -S`); imports `taskman.py` so its bytecode is cached between polls |
 | `preview.png` | Marketplace card image |
 | `test_taskman.py` | Collector tests |
 | `test_task_model.mjs` | Display-model tests |
