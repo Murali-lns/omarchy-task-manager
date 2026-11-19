@@ -19,6 +19,18 @@ Item {
   // packages, which this stdlib-only helper never needs.
   readonly property string script: Qt.resolvedUrl("bin/taskman-run.py").toString().replace(/^file:\/\//, "")
   readonly property var pythonFlags: ["-I", "-S"]
+  // The helper gets a cleared environment with only what it needs: HOME for
+  // its state file, and the two variables hyprctl uses to reach the running
+  // compositor for window titles. Nothing else (LD_PRELOAD, PYTHON*, PATH)
+  // is inherited from the shell.
+  readonly property var childEnv: ({
+    "HOME": Quickshell.env("HOME") || "",
+    "XDG_RUNTIME_DIR": Quickshell.env("XDG_RUNTIME_DIR") || "",
+    "HYPRLAND_INSTANCE_SIGNATURE": Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE") || ""
+  })
+  // A poll normally takes well under a second; a helper still running after
+  // this is stopped so a stuck read can never stall polling for good.
+  readonly property int helperDeadlineMs: 10000
 
   property bool detail: false
   property int revision: 0
@@ -150,8 +162,16 @@ Item {
     root.poll()
   }
 
+  // The helper's output is bounded by construction: at most 8192 /proc entries
+  // and 4 KiB of each command line are read, and every text field it emits is
+  // cut to a fixed length (bin/taskman.py), so this collector holds a bounded
+  // document. The helper itself is plugin code started by absolute path.
   Process {
     id: pollProcess
+    clearEnvironment: true
+    environment: root.childEnv
+    workingDirectory: "/"
+    onRunningChanged: if (running) pollDeadline.restart(); else pollDeadline.stop()
     stdout: StdioCollector {
       id: pollOut
       waitForEnd: true
@@ -165,12 +185,36 @@ Item {
     }
   }
 
+  Timer {
+    id: pollDeadline
+    interval: root.helperDeadlineMs
+    repeat: false
+    onTriggered: if (pollProcess.running) {
+      console.warn("task-manager snapshot helper passed its deadline; stopping it")
+      pollProcess.running = false
+    }
+  }
+
   Process {
     id: endProcess
+    clearEnvironment: true
+    environment: root.childEnv
+    workingDirectory: "/"
+    onRunningChanged: if (running) endDeadline.restart(); else endDeadline.stop()
     stdout: StdioCollector {
       id: endOut
       waitForEnd: true
       onStreamFinished: root.handleEnd(endOut.text)
+    }
+  }
+
+  Timer {
+    id: endDeadline
+    interval: root.helperDeadlineMs
+    repeat: false
+    onTriggered: if (endProcess.running) {
+      console.warn("task-manager end helper passed its deadline; stopping it")
+      endProcess.running = false
     }
   }
 

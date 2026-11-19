@@ -57,6 +57,14 @@ The plugin runs with the signed-in user's ordinary desktop permissions.
 - End task signals only the signed-in user's own processes, and only after confirmation. The signal goes through a pidfd opened on that task, and only when its start time still matches, so a recycled PID cannot receive it.
 - It does not read credentials, prompts, or message contents, and it does not open a network connection.
 
+### Bounded reads and process boundary
+
+- Every file read is capped on the bytes actually read: `/proc` and `/sys` text and `.desktop` files at 256 KiB, each command line at 4 KiB (only 240 characters are shown), and the sample file is ignored if it is over 256 KiB. At most 8192 `/proc` entries and 256 autostart files per folder are examined per poll.
+- `hyprctl` and `nvidia-smi` are run by absolute path with no shell. Their output is read in chunks under a 1 to 2 second deadline, and a tool that writes more than 1 MiB is stopped and its output dropped.
+- The shell starts the helper as `/usr/bin/python3 -I -S bin/taskman-run.py` with a cleared environment that holds only `HOME`, `XDG_RUNTIME_DIR` and `HYPRLAND_INSTANCE_SIGNATURE` (the last two let `hyprctl` reach the running compositor). A helper still running after 10 seconds is stopped, so a stuck read cannot stall polling.
+- Every text field the helper prints is cut to a fixed length, so the shell only ever receives a bounded document.
+- The sample file is written through a temporary file opened with `O_NOFOLLOW` and mode `0600`, then renamed into place; a symlink planted at the temporary name is refused.
+
 ## External dependencies
 
 None beyond Omarchy and Python 3. `nvidia-smi` and `hyprctl` are optional local tools and are used only when they are already installed.

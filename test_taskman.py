@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -678,6 +679,85 @@ class PollCostTests(unittest.TestCase):
         self.assertIn('readonly property var pythonFlags: ["-I", "-S"]', source)
         self.assertEqual(source.count("[root.python].concat(root.pythonFlags, [root.script,"), 2)
         self.assertNotIn("[root.python, root.script", source)
+
+
+
+class BoundedReadTests(unittest.TestCase):
+    """Every read of outside data is capped (marketplace review bar, Nov 2026)."""
+
+    ROOT = Path(__file__).resolve().parent
+
+    def test_text_reads_stop_at_the_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            big = Path(tmp) / "big.desktop"
+            big.write_bytes(b"x" * (taskman.MAX_TEXT_BYTES * 3))
+            self.assertEqual(len(taskman.read_text(big)), taskman.MAX_TEXT_BYTES)
+            self.assertEqual(len(taskman.read_bytes(big, 4096)), 4096)
+
+    def test_oversized_state_file_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "sample.json"
+            state.write_text('{"a": "' + "x" * (taskman.MAX_TEXT_BYTES + 10) + '"}')
+            self.assertEqual(taskman.load_state(state), {})
+            state.write_text('{"a": 1}')
+            self.assertEqual(taskman.load_state(state), {"a": 1})
+
+    def test_state_write_refuses_a_planted_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "victim"
+            target.write_text("keep")
+            state = Path(tmp) / "state" / "sample.json"
+            state.parent.mkdir()
+            os.symlink(target, state.with_suffix(".json.tmp"))
+            with self.assertRaises(OSError):
+                taskman.save_state(state, {"a": 1})
+            self.assertEqual(target.read_text(), "keep")
+
+    def test_flooding_tool_is_killed_and_gives_nothing(self):
+        flood = [sys.executable, "-c", "import sys\nwhile True: sys.stdout.write('x' * 65536)"]
+        started = time.monotonic()
+        self.assertEqual(taskman.run_capped(flood, 20.0, limit=64 * 1024), "")
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_hung_tool_hits_its_deadline(self):
+        started = time.monotonic()
+        self.assertEqual(taskman.run_capped([sys.executable, "-c", "import time; time.sleep(30)"], 1.0), "")
+        self.assertLess(time.monotonic() - started, 6)
+
+    def test_normal_tool_output_and_failure_status(self):
+        self.assertEqual(taskman.run_capped([sys.executable, "-c", "print('ok')"], 10.0), "ok\n")
+        self.assertEqual(taskman.run_capped([sys.executable, "-c", "raise SystemExit(2)"], 10.0), "")
+        self.assertEqual(taskman.run_capped(["/nonexistent/tool"], 10.0), "")
+
+    def test_autostart_folder_is_read_up_to_a_fixed_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user = Path(tmp) / "user"
+            user.mkdir()
+            for i in range(taskman.MAX_AUTOSTART_FILES + 40):
+                (user / f"app{i:03d}.desktop").write_text(f"[Desktop Entry]\nName=App {i}\nExec=/bin/true\n")
+            rows = taskman.read_autostart(user, Path(tmp) / "none")
+        self.assertLessEqual(len(rows), taskman.MAX_AUTOSTART_FILES)
+
+    def test_no_unbounded_capture_or_whole_file_read_remains(self):
+        source = (self.ROOT / "bin" / "taskman.py").read_text()
+        self.assertNotIn("capture_output", source)
+        self.assertNotIn("subprocess.run(", source)
+        self.assertNotIn(".read_text(", source)
+        self.assertNotRegex(source, r"handle\.read\(\)")
+        self.assertIn("read_bytes(base + \"/cmdline\", CMDLINE_READ_BYTES)", source)
+        self.assertIn("for name in names[:MAX_PROCESS_ENTRIES]:", source)
+
+    def test_service_processes_get_a_clean_env_and_a_deadline(self):
+        source = (self.ROOT / "Service.qml").read_text()
+        self.assertEqual(source.count("clearEnvironment: true"), 2)
+        self.assertEqual(source.count("environment: root.childEnv"), 2)
+        for needle in ("pollDeadline.restart()", "endDeadline.restart()",
+                       "pollProcess.running = false", "endProcess.running = false"):
+            self.assertIn(needle, source)
+        env = source[source.index("readonly property var childEnv"):]
+        env = env[:env.index("})")]
+        self.assertEqual(sorted(re.findall(r'"([A-Z_]+)":', env)),
+                         ["HOME", "HYPRLAND_INSTANCE_SIGNATURE", "XDG_RUNTIME_DIR"])
 
 
 if __name__ == "__main__":

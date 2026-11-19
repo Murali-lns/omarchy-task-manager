@@ -26,6 +26,13 @@ PF_KTHREAD = 0x00200000
 STALE_SECONDS = 10.0
 INLINE_SAMPLE_SECONDS = 0.2
 CMDLINE_LIMIT = 240
+# Every read of outside data is capped on the bytes actually read, so a large
+# or growing file, or a flooding helper, cannot exhaust this short-lived helper.
+MAX_TEXT_BYTES = 256 * 1024     # /proc text files, .desktop files, the state file
+CMDLINE_READ_BYTES = 4096       # only CMDLINE_LIMIT characters are ever shown
+MAX_RUNNER_BYTES = 1024 * 1024  # hyprctl / nvidia-smi stdout
+MAX_PROCESS_ENTRIES = 8192      # /proc entries examined per sample
+MAX_AUTOSTART_FILES = 256       # .desktop files read per autostart folder
 STATE_NAME = "sample.json"
 
 PROTECTED_COMMS = frozenset({
@@ -541,22 +548,9 @@ def default_pci_ids() -> Path:
 
 
 def default_nvidia_query() -> str:
-    import subprocess
     if not os.path.isfile(NVIDIA_SMI) or not os.access(NVIDIA_SMI, os.X_OK):
         return ""
-    try:
-        completed = subprocess.run(
-            [NVIDIA_SMI, "--query-gpu=" + NVIDIA_FIELDS, "--format=csv,noheader,nounits"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    if completed.returncode != 0:
-        return ""
-    return completed.stdout or ""
+    return run_capped([NVIDIA_SMI, "--query-gpu=" + NVIDIA_FIELDS, "--format=csv,noheader,nounits"], 2.0)
 
 
 def read_live_gpus(drm_root: Path, nvidia_runner, pci_ids: Path) -> list:
@@ -702,22 +696,74 @@ def user_name(uid, cache: dict) -> str:
     return cache[uid]
 
 
-def read_text(path) -> str:
-    # Plain open() instead of Path.read_text(): the process walk calls this
+def read_text(path, limit: int = MAX_TEXT_BYTES) -> str:
+    # Plain open() instead of pathlib's text reader: the process walk calls this
     # thousands of times per poll and pathlib's per-call overhead dominated.
+    # At most `limit` bytes are read; longer files are cut, never loaded whole.
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            return handle.read()
+        with open(path, "rb") as handle:
+            return handle.read(limit).decode("utf-8", "replace")
     except OSError:
         return ""
 
 
-def read_bytes(path) -> bytes:
+def read_bytes(path, limit: int = MAX_TEXT_BYTES) -> bytes:
     try:
         with open(path, "rb") as handle:
-            return handle.read()
+            return handle.read(limit)
     except OSError:
         return b""
+
+
+def run_capped(argv: list, timeout: float, limit: int = MAX_RUNNER_BYTES) -> str:
+    """Run a fixed absolute-path tool and return its stdout, or "".
+
+    Unlike a captured subprocess.run, stdout is read in chunks under
+    the deadline and the tool is killed once it passes `limit` bytes, so its
+    output is never accumulated beyond the cap. Errors and timeouts give "".
+    """
+    import select
+    import subprocess
+
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+    except OSError:
+        return ""
+    deadline = time.monotonic() + timeout
+    chunks = []
+    size = 0
+    ok = False
+    try:
+        fd = proc.stdout.fileno()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
+            if not ready:
+                continue
+            chunk = os.read(fd, min(65536, limit + 1 - size))
+            if not chunk:
+                ok = True
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > limit:
+                break
+    finally:
+        if not ok:
+            proc.kill()
+        try:
+            proc.wait(timeout=max(0.1, deadline - time.monotonic()) if ok else 2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+            ok = False
+        proc.stdout.close()
+    if not ok or proc.returncode != 0:
+        return ""
+    return b"".join(chunks).decode("utf-8", "replace")
 
 
 def default_state_path() -> Path:
@@ -729,8 +775,12 @@ def default_state_path() -> Path:
 
 def load_state(path: Path) -> dict:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_TEXT_BYTES + 1)
+        if len(raw) > MAX_TEXT_BYTES:
+            return {}
+        payload = json.loads(raw)
+    except (OSError, ValueError):
         return {}
     return payload if isinstance(payload, dict) else {}
 
@@ -738,7 +788,10 @@ def load_state(path: Path) -> dict:
 def save_state(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    # O_NOFOLLOW: a symlink planted at the temp name is refused, not written through.
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, separators=(",", ":")))
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)
     os.chmod(path, 0o600)
@@ -780,7 +833,7 @@ def sample_processes(proc_root: Path) -> dict:
     except OSError:
         return found
     root = os.fspath(proc_root)
-    for name in names:
+    for name in names[:MAX_PROCESS_ENTRIES]:
         if not name.isdigit():
             continue
         base = f"{root}/{name}"
@@ -790,7 +843,7 @@ def sample_processes(proc_root: Path) -> dict:
         if parsed["flags"] & PF_KTHREAD:
             continue
         status = parse_status(read_text(base + "/status"))
-        cmdline = decode_cmdline(read_bytes(base + "/cmdline"))
+        cmdline = decode_cmdline(read_bytes(base + "/cmdline", CMDLINE_READ_BYTES))
         gpu = read_process_gpu(base)
         found[parsed["pid"]] = {
             "stat": parsed,
@@ -1032,22 +1085,9 @@ def parse_nvidia_pmon(text: str) -> dict:
 
 
 def default_nvidia_pmon() -> str:
-    import subprocess
     if not os.path.isfile(NVIDIA_SMI) or not os.access(NVIDIA_SMI, os.X_OK):
         return ""
-    try:
-        completed = subprocess.run(
-            [NVIDIA_SMI, "pmon", "-c", "1", "-s", "um"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    if completed.returncode != 0:
-        return ""
-    return completed.stdout or ""
+    return run_capped([NVIDIA_SMI, "pmon", "-c", "1", "-s", "um"], 2.0)
 
 
 def process_gpu_fields(item: dict, previous: dict, elapsed, nvidia: dict) -> dict:
@@ -1186,7 +1226,19 @@ def read_autostart(user_dir: Path, system_dir: Path) -> list:
         rows = []
         if not directory.is_dir():
             return rows
-        for path in sorted(directory.glob("*.desktop")):
+        # Stream the folder and stop at a fixed count instead of globbing it whole.
+        found = []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".desktop"):
+                        found.append(entry.name)
+                        if len(found) >= MAX_AUTOSTART_FILES:
+                            break
+        except OSError:
+            return rows
+        for name in sorted(found):
+            path = directory / name
             if path.is_symlink():
                 continue
             parsed = parse_desktop(read_text(path), source, path.name)
@@ -1322,17 +1374,9 @@ def emit(payload: dict) -> int:
 
 
 def default_window_runner():
-    import subprocess
     if not os.path.isfile(HYPRCTL) or not os.access(HYPRCTL, os.X_OK):
         return ""
-    completed = subprocess.run(
-        [HYPRCTL, "clients", "-j"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=1.0,
-    )
-    return completed.stdout
+    return run_capped([HYPRCTL, "clients", "-j"], 1.0)
 
 
 def build_parser():
