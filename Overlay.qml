@@ -360,6 +360,28 @@ Item {
   // Every color derives from the live theme (accent, urgent, foreground), so
   // the panel follows `omarchy theme set` without edits here.
 
+  // Before the first poll the host fields are undefined. Show a pending mark
+  // instead of a formatter placeholder the monospace font may not draw cleanly.
+  function known(value) {
+    return value !== null && value !== undefined && isFinite(Number(value))
+  }
+
+  // Activity as a share of the recent peak. The sensors report no link
+  // capacity, so these bars are relative to the window the charts already show.
+  function rateShare(now, first, second) {
+    var a = first || []
+    var b = second || []
+    var peak = 0
+    var n = Math.max(a.length, b.length)
+    for (var i = 0; i < n; i++) peak = Math.max(peak, (Number(a[i]) || 0) + (Number(b[i]) || 0))
+    return peak > 0 ? Math.min(100, (Number(now) || 0) * 100 / peak) : 0
+  }
+
+  // Blank for processes that hold no GPU memory keeps the column quiet.
+  function gpuMemText(row) {
+    return row && Number(row.gpuMemBytes) > 0 ? TaskModel.formatGpu(row) : ""
+  }
+
   component Glyph: Text {
     textFormat: Text.PlainText
     font.family: root.fontFamily
@@ -369,7 +391,7 @@ Item {
     horizontalAlignment: Text.AlignHCenter
   }
 
-  // Thin horizontal usage bar (0–100).
+  // Thin horizontal usage bar (0 to 100).
   component Meter: Rectangle {
     id: meter
     property real value: 0
@@ -394,16 +416,19 @@ Item {
     property real fontSize: Style.font.bodySmall
     readonly property int pad: Style.spacing.xxs
     signal picked(string value)
-    implicitWidth: segRow.implicitWidth + seg.pad * 2
-    implicitHeight: Style.spacing.controlHeight + seg.pad * 2
+    implicitWidth: segGrid.implicitWidth + seg.pad * 2
+    implicitHeight: segGrid.implicitHeight + seg.pad * 2
     radius: root.innerRadius
     color: root.surface
     border.width: 1
     border.color: root.hairline
 
-    Row {
-      id: segRow
+    // Capped at four columns: a longer option list wraps to a second row
+    // instead of squeezing every label.
+    Grid {
+      id: segGrid
       anchors.centerIn: parent
+      columns: Math.max(1, Math.min(seg.options.length, 4))
       spacing: seg.pad
       Repeater {
         model: seg.options
@@ -492,75 +517,108 @@ Item {
     }
   }
 
-  // Summary tile above the process list.
-  component StatTile: Rectangle {
-    id: tile
+  // One live figure above every tab: caption, value, a detail line (or a
+  // down/up pair for rates), and a mini bar.
+  component Vital: Rectangle {
+    id: vital
     property string glyph: ""
     property string label: ""
     property string value: ""
     property string sub: ""
-    property real meter: -1
+    property string subDown: ""
+    property string subUp: ""
+    property real meter: 0
     property color ink: root.accent
-    height: tileCol.implicitHeight + Style.spacing.lg * 2
+    readonly property bool paired: vital.subDown !== "" || vital.subUp !== ""
+    height: vitalCol.implicitHeight + Style.spacing.xl * 2
     radius: root.innerRadius
     color: root.surface
     border.width: 1
     border.color: root.hairline
 
     Column {
-      id: tileCol
+      id: vitalCol
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.top: parent.top
-      anchors.margins: Style.spacing.lg + Style.spacing.xs
-      spacing: Style.spacing.sm
+      anchors.margins: Style.spacing.xl
+      spacing: Style.spacing.xs
+
       Row {
         spacing: Style.spacing.md
         Glyph {
           anchors.verticalCenter: parent.verticalCenter
-          text: tile.glyph
-          color: tile.ink
+          text: vital.glyph
+          color: vital.ink
           font.pixelSize: Style.font.caption
         }
         Text {
           textFormat: Text.PlainText
           anchors.verticalCenter: parent.verticalCenter
-          text: tile.label.toUpperCase()
+          text: vital.label.toUpperCase()
           color: root.muted
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           font.letterSpacing: Style.space(1)
         }
       }
-      Row {
+      Text {
+        textFormat: Text.PlainText
         width: parent.width
-        spacing: Style.spacing.md
-        Text {
-          textFormat: Text.PlainText
-          id: tileValue
+        text: vital.value
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.heading
+        font.bold: true
+        elide: Text.ElideRight
+      }
+      Text {
+        textFormat: Text.PlainText
+        visible: !vital.paired
+        width: parent.width
+        text: vital.sub
+        color: root.muted
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideRight
+      }
+      Row {
+        visible: vital.paired
+        spacing: Style.spacing.xs
+        Glyph {
           anchors.verticalCenter: parent.verticalCenter
-          text: tile.value
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.heading
-          font.bold: true
+          text: "\uf063"
+          color: root.muted
+          font.pixelSize: Style.font.caption
         }
         Text {
           textFormat: Text.PlainText
           anchors.verticalCenter: parent.verticalCenter
-          width: Math.max(0, parent.width - tileValue.implicitWidth - parent.spacing)
-          text: tile.sub
+          text: vital.subDown
           color: root.muted
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
+        }
+        Item { width: Style.spacing.lg; height: 1 }
+        Glyph {
+          anchors.verticalCenter: parent.verticalCenter
+          text: "\uf062"
+          color: root.muted
+          font.pixelSize: Style.font.caption
+        }
+        Text {
+          textFormat: Text.PlainText
+          anchors.verticalCenter: parent.verticalCenter
+          text: vital.subUp
+          color: root.muted
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
         }
       }
       Meter {
         width: parent.width
-        value: Math.max(0, tile.meter)
-        ink: tile.ink
-        opacity: tile.meter >= 0 ? 1 : 0
+        value: Math.max(0, vital.meter)
+        ink: vital.ink
       }
     }
   }
@@ -937,15 +995,15 @@ Item {
           anchors.top: parent.top
           spacing: root.gap
 
-          Item {
-            width: parent.width
-            height: Math.max(titleBlock.implicitHeight, tabSeg.implicitHeight)
+          PanelHero {
+            id: hero
+            title: "Task Manager"
+            meta: root.subtitle
+            detail: root.tab === "startup" ? root.startupEnabled + " enabled" : ""
+            foreground: root.foreground
+            fontFamily: root.fontFamily
 
-            Row {
-              id: titleBlock
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.spacing.xl
+            iconComponent: Component {
               Rectangle {
                 width: Style.space(40)
                 height: width
@@ -960,63 +1018,43 @@ Item {
                   font.pixelSize: Style.font.iconLarge
                 }
               }
-              Column {
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.spacing.xxs
-                Text {
-                  textFormat: Text.PlainText
-                  text: "Task Manager"
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.heading
-                  font.bold: true
-                }
-                Text {
-                  textFormat: Text.PlainText
-                  text: root.subtitle
-                  color: root.muted
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
-              }
             }
 
-            Row {
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.spacing.lg
-              Segmented {
-                id: tabSeg
-                value: root.tab
-                fontSize: Style.font.bodySmall
-                options: [
-                  { value: "processes", label: "Processes", glyph: "\uf0ae" },
-                  { value: "performance", label: "Performance", glyph: "\uf1fe" },
-                  { value: "startup", label: "Startup", glyph: "\uf135" }
-                ]
-                onPicked: function(value) { root.tab = value }
-              }
-              Rectangle {
-                anchors.verticalCenter: parent.verticalCenter
-                width: tabSeg.implicitHeight
-                height: width
-                radius: root.innerRadius
-                color: closeMouse.containsMouse ? Util.alpha(root.danger, 0.18) : root.surface
-                border.width: 1
-                border.color: closeMouse.containsMouse ? Util.alpha(root.danger, 0.5) : root.hairline
-                Behavior on color { ColorAnimation { duration: 140 } }
-                Glyph {
-                  anchors.centerIn: parent
-                  text: "\uf00d"
-                  color: closeMouse.containsMouse ? root.danger : root.muted
-                  font.pixelSize: Style.font.bodySmall
+            trailingControl: Component {
+              Row {
+                spacing: Style.spacing.lg
+                Segmented {
+                  id: tabSeg
+                  value: root.tab
+                  fontSize: Style.font.bodySmall
+                  options: [
+                    { value: "processes", label: "Processes", glyph: "\uf0ae" },
+                    { value: "performance", label: "Performance", glyph: "\uf1fe" },
+                    { value: "startup", label: "Startup", glyph: "\uf135" }
+                  ]
+                  onPicked: function(value) { root.tab = value }
                 }
-                MouseArea {
-                  id: closeMouse
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.dismiss()
+                Rectangle {
+                  width: tabSeg.implicitHeight
+                  height: width
+                  radius: root.innerRadius
+                  color: closeMouse.containsMouse ? Util.alpha(root.danger, 0.18) : root.surface
+                  border.width: 1
+                  border.color: closeMouse.containsMouse ? Util.alpha(root.danger, 0.5) : root.hairline
+                  Behavior on color { ColorAnimation { duration: 140 } }
+                  Glyph {
+                    anchors.centerIn: parent
+                    text: "\uf00d"
+                    color: closeMouse.containsMouse ? root.danger : root.muted
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                  MouseArea {
+                    id: closeMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.dismiss()
+                  }
                 }
               }
             }
@@ -1056,11 +1094,79 @@ Item {
           }
         }
 
+        // ── Summary: one card per resource, shown on every tab ──
+        // Columns follow the width (five across when there is room), and the
+        // qualified reads keep the process table's `columns` id out of the way.
+        Grid {
+          id: vitalGrid
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: header.bottom
+          anchors.topMargin: root.gap + Style.spacing.xs
+          spacing: Style.spacing.lg
+          columns: Math.max(1, Math.min(5, Math.floor((width + spacing) / (Style.space(150) + spacing))))
+          readonly property real cellW: (width - spacing * (vitalGrid.columns - 1)) / vitalGrid.columns
+
+          Vital {
+            width: vitalGrid.cellW
+            glyph: "\uf2db"
+            label: "CPU"
+            value: root.known(root.host.cpuPercent) ? TaskModel.formatCpu(root.host.cpuPercent) : "…"
+            sub: (root.host.cpuCount || 0) + " cores"
+            meter: root.cpuShare(root.host.cpuPercent)
+            ink: root.heat(root.host.cpuPercent)
+          }
+          Vital {
+            width: vitalGrid.cellW
+            glyph: "\uf1c0"
+            label: "Memory"
+            value: root.known(root.host.memUsed) ? TaskModel.formatBytes(root.host.memUsed) : "…"
+            sub: root.known(root.host.memTotal) ? "of " + TaskModel.formatBytes(root.host.memTotal) : ""
+            meter: Number(root.host.memPercent) || 0
+            ink: root.heat(root.host.memPercent)
+          }
+          Vital {
+            width: vitalGrid.cellW
+            glyph: "\uf108"
+            label: root.gpuTop ? "GPU · " + (root.gpuTop.shortName || "VRAM") : "GPU"
+            value: root.gpuTop ? TaskModel.formatBytes(root.gpuTop.memUsed) : "n/a"
+            sub: root.gpuTop
+              ? (root.known(root.gpuTop.memTotal) ? "of " + TaskModel.formatBytes(root.gpuTop.memTotal) : "VRAM in use")
+              : "No GPU reported"
+            meter: root.gpuTop ? (Number(root.gpuTop.memPercent) || 0) : 0
+            ink: root.heat(root.gpuTop ? root.gpuTop.memPercent : 0)
+          }
+          Vital {
+            width: vitalGrid.cellW
+            glyph: "\uf0a0"
+            label: "Disk"
+            value: TaskModel.formatRate((Number(root.host.diskReadBps) || 0) + (Number(root.host.diskWriteBps) || 0))
+            subDown: TaskModel.formatRate(Number(root.host.diskReadBps) || 0)
+            subUp: TaskModel.formatRate(Number(root.host.diskWriteBps) || 0)
+            meter: root.rateShare(
+              (Number(root.host.diskReadBps) || 0) + (Number(root.host.diskWriteBps) || 0),
+              root.service ? root.service.diskReadHistory : [],
+              root.service ? root.service.diskWriteHistory : [])
+          }
+          Vital {
+            width: vitalGrid.cellW
+            glyph: "\uf0ec"
+            label: "Network"
+            value: TaskModel.formatRate((Number(root.host.netRxBps) || 0) + (Number(root.host.netTxBps) || 0))
+            subDown: TaskModel.formatRate(Number(root.host.netRxBps) || 0)
+            subUp: TaskModel.formatRate(Number(root.host.netTxBps) || 0)
+            meter: root.rateShare(
+              (Number(root.host.netRxBps) || 0) + (Number(root.host.netTxBps) || 0),
+              root.service ? root.service.netRxHistory : [],
+              root.service ? root.service.netTxHistory : [])
+          }
+        }
+
         Item {
           id: body
           anchors.left: parent.left
           anchors.right: parent.right
-          anchors.top: header.bottom
+          anchors.top: vitalGrid.bottom
           anchors.bottom: root.tab === "processes" ? footer.top : parent.bottom
           anchors.topMargin: root.gap + Style.spacing.sm
           anchors.bottomMargin: root.tab === "processes" ? root.gap : 0
@@ -1070,61 +1176,11 @@ Item {
             anchors.fill: parent
             visible: root.tab === "processes"
 
-            Row {
-              id: statRow
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
-              spacing: root.gap
-              readonly property int count: root.gpuTop ? 4 : 3
-              readonly property real tileW: (width - spacing * (count - 1)) / count
-
-              StatTile {
-                width: statRow.tileW
-                glyph: "\uf2db"
-                label: "CPU"
-                value: TaskModel.formatCpu(root.host.cpuPercent)
-                sub: (root.host.cpuCount || 0) + " cores"
-                meter: Number(root.host.cpuPercent) || 0
-                ink: root.heat(root.host.cpuPercent)
-              }
-              StatTile {
-                width: statRow.tileW
-                glyph: "\uf1c0"
-                label: "Memory"
-                value: TaskModel.formatBytes(root.host.memUsed)
-                sub: "of " + TaskModel.formatBytes(root.host.memTotal)
-                meter: Number(root.host.memPercent) || 0
-                ink: root.heat(root.host.memPercent)
-              }
-              StatTile {
-                visible: !!root.gpuTop
-                width: statRow.tileW
-                glyph: "\uf108"
-                label: root.gpuTop ? "GPU · " + (root.gpuTop.shortName || "VRAM") : "GPU"
-                value: root.gpuTop ? TaskModel.formatBytes(root.gpuTop.memUsed) : "—"
-                sub: root.gpuTop && root.gpuTop.memTotal ? "of " + TaskModel.formatBytes(root.gpuTop.memTotal) : ""
-                meter: root.gpuTop ? (Number(root.gpuTop.memPercent) || 0) : -1
-                ink: root.heat(root.gpuTop ? root.gpuTop.memPercent : 0)
-              }
-              StatTile {
-                width: statRow.tileW
-                glyph: "\uf0ae"
-                label: "Processes"
-                value: String(root.shownCount)
-                sub: root.shownCount !== root.processes.length
-                  ? "of " + root.processes.length + " shown"
-                  : "up " + TaskModel.formatUptime(root.host.uptimeSec)
-                meter: -1
-              }
-            }
-
             Item {
               id: toolbar
               anchors.left: parent.left
               anchors.right: parent.right
-              anchors.top: statRow.bottom
-              anchors.topMargin: root.gap + Style.spacing.sm
+              anchors.top: parent.top
               height: Math.max(searchField.implicitHeight, kindSeg.implicitHeight)
 
               TextField {
@@ -1253,7 +1309,7 @@ Item {
                   anchors.topMargin: 1
                   anchors.bottomMargin: 1
                   radius: root.innerRadius
-                  color: rowItem.isSel ? Util.alpha(root.accent, 0.13)
+                  color: rowItem.isSel ? Util.alpha(root.accent, 0.10)
                     : (rowMouse.containsMouse ? root.surfaceHot : "transparent")
                 }
                 Rectangle {
@@ -1369,7 +1425,7 @@ Item {
                     }
                   }
 
-                  // CPU: value + heat bar
+                  // CPU: value + heat bar, both right aligned
                   Column {
                     width: root.colW(0.10)
                     anchors.verticalCenter: parent.verticalCenter
@@ -1396,7 +1452,7 @@ Item {
                     width: root.colW(0.15)
                     height: parent.height
                     horizontalAlignment: Text.AlignRight
-                    text: TaskModel.formatGpu(rowItem.modelData)
+                    text: root.gpuMemText(rowItem.modelData)
                     color: (rowItem.modelData.gpuMemBytes || 0) > 0 ? root.foreground : root.muted
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -1404,7 +1460,7 @@ Item {
                     verticalAlignment: Text.AlignVCenter
                   }
 
-                  // Memory: value + share of total RAM
+                  // Memory: value + share of total RAM, both right aligned
                   Column {
                     width: root.colW(0.13)
                     anchors.verticalCenter: parent.verticalCenter
@@ -1558,10 +1614,10 @@ Item {
                 width: perfColumn.width
                 glyph: "\uf2db"
                 title: "CPU"
-                value: TaskModel.formatCpu(root.host.cpuPercent)
+                value: root.known(root.host.cpuPercent) ? TaskModel.formatCpu(root.host.cpuPercent) : "…"
                 detail: (root.host.cpuCount || 0) + " cores  ·  load " + (root.host.load && root.host.load.length === 3
                   ? Number(root.host.load[0]).toFixed(2) + "  " + Number(root.host.load[1]).toFixed(2) + "  " + Number(root.host.load[2]).toFixed(2)
-                  : "—")
+                  : "n/a")
                 history: root.service ? root.service.cpuHistory : []
                 cores: root.host.cores || []
                 ink: root.heat(root.host.cpuPercent)
@@ -1584,7 +1640,7 @@ Item {
                     width: gpuGrid.cellW
                     glyph: "\uf108"
                     title: modelData.name || "GPU"
-                    value: (modelData.memUsed === null || modelData.memUsed === undefined) ? "—" : TaskModel.formatBytes(modelData.memUsed)
+                    value: root.known(modelData.memUsed) ? TaskModel.formatBytes(modelData.memUsed) : "n/a"
                     detail: TaskModel.gpuDetail(modelData)
                     history: (root.service && root.service.gpuHistories && index < root.service.gpuHistories.length)
                       ? root.service.gpuHistories[index]
@@ -1605,7 +1661,7 @@ Item {
                   compact: true
                   glyph: "\uf1c0"
                   title: "Memory"
-                  value: TaskModel.formatBytes(root.host.memUsed)
+                  value: root.known(root.host.memUsed) ? TaskModel.formatBytes(root.host.memUsed) : "…"
                   detail: TaskModel.formatCpu(root.host.memPercent) + " of " + TaskModel.formatBytes(root.host.memTotal)
                   detail2: root.host.swapTotal > 0 ? "swap " + TaskModel.formatBytes(root.host.swapUsed) : ""
                   history: root.service ? root.service.memHistory : []
@@ -1617,8 +1673,8 @@ Item {
                   glyph: "\uf0a0"
                   title: "Disk"
                   value: TaskModel.formatRate((Number(root.host.diskReadBps) || 0) + (Number(root.host.diskWriteBps) || 0))
-                  detail: "read " + TaskModel.formatRate(root.host.diskReadBps)
-                  detail2: "write " + TaskModel.formatRate(root.host.diskWriteBps)
+                  detail: "read " + TaskModel.formatRate(Number(root.host.diskReadBps) || 0)
+                  detail2: "write " + TaskModel.formatRate(Number(root.host.diskWriteBps) || 0)
                   history: root.service && root.service.diskReadHistory ? root.service.diskReadHistory : []
                   history2: root.service && root.service.diskWriteHistory ? root.service.diskWriteHistory : []
                   maxValue: 0
@@ -1629,8 +1685,8 @@ Item {
                   glyph: "\uf0ec"
                   title: "Network"
                   value: TaskModel.formatRate((Number(root.host.netRxBps) || 0) + (Number(root.host.netTxBps) || 0))
-                  detail: "down " + TaskModel.formatRate(root.host.netRxBps)
-                  detail2: "up " + TaskModel.formatRate(root.host.netTxBps)
+                  detail: "down " + TaskModel.formatRate(Number(root.host.netRxBps) || 0)
+                  detail2: "up " + TaskModel.formatRate(Number(root.host.netTxBps) || 0)
                   history: root.service && root.service.netRxHistory ? root.service.netRxHistory : []
                   history2: root.service && root.service.netTxHistory ? root.service.netTxHistory : []
                   maxValue: 0
