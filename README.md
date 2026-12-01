@@ -2,7 +2,7 @@
 
 A local Windows-style task manager for the Omarchy shell. Process names, CPU, memory, GPU, and startup apps stay on this machine. Nothing is sent over the network.
 
-![Task Manager panel with Processes selected, CPU, memory, and GPU cards, and the process list](preview.png)
+![Task Manager panel with Processes selected, CPU, memory, GPU, disk and network cards, and the process list](preview.png)
 
 ## Requirements
 
