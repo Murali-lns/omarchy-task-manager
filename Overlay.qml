@@ -45,8 +45,14 @@ Item {
   property color border: Color.menu.border
   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
   property color scrim: Color.menu.scrim
-  readonly property color muted: Qt.darker(foreground, 1.55)
-  readonly property color danger: Color.urgent
+  // Faded, not darkened: darkening makes quiet text the loudest on a light theme.
+  readonly property color muted: Util.alpha(foreground, 0.65)
+  // Some themes map "urgent" to a cream or grey that reads as normal text, so
+  // End task and a full disk would look like anything else. Those get a red.
+  readonly property color danger: Color.urgent.hslSaturation > 0.25
+    && (Color.urgent.hslHue < 0.09 || Color.urgent.hslHue > 0.9)
+    && Color.urgent.hslLightness < 0.85 ? Color.urgent : "#e5645a"
+  readonly property string me: Quickshell.env("USER") || ""
   readonly property int cornerRadius: Style.cornerRadius
   property string fontFamily: Style.font.menuFamily
   property int contentMargin: Style.spacing.panelPadding
@@ -66,8 +72,7 @@ Item {
   readonly property int colGap: Style.spacing.lg
   readonly property int listRowHeight: Math.round(root.rowHeight * 1.3)
   readonly property string subtitle: root.host && root.host.memTotal
-    ? (root.host.cpuCount || 0) + " cores  ·  " + TaskModel.formatBytes(root.host.memTotal) + " RAM  ·  up " + TaskModel.formatUptime(root.host.uptimeSec)
-    : "Reading system…"
+    ? "Up " + TaskModel.formatUptime(root.host.uptimeSec) : "Reading system…"
   readonly property var gpuTop: {
     var list = (root.host && root.host.gpus) || []
     var best = null
@@ -102,6 +107,21 @@ Item {
   function initial(name) {
     var s = String(name || "").replace(/^[^A-Za-z0-9]+/, "")
     return (s.charAt(0) || "?").toUpperCase()
+  }
+
+  // An app's own icon, found the way Omarchy's dock finds it: window class to
+  // desktop entry to theme icon. "" when there is none; the row shows a letter.
+  function iconFile(name) {
+    var value = String(name || "")
+    if (value === "") return ""
+    return value.charAt(0) === "/" ? Util.fileUrl(value) : Quickshell.iconPath(value, true)
+  }
+  function appIcon(row) {
+    var loaded = DesktopEntries.applications.values.length   // look again once the app list is in
+    if (!row || !loaded) return ""
+    var entry = row.windowClass ? DesktopEntries.heuristicLookup(row.windowClass)
+                                : DesktopEntries.byId(String(row.label || "").toLowerCase())
+    return entry ? root.iconFile(entry.icon) : root.iconFile(row.windowClass)
   }
 
   function cpuShare(value) { return Math.max(0, Math.min(100, Number(value) || 0)) }
@@ -153,6 +173,26 @@ Item {
     return null
   }
 
+  function select(entry) {
+    root.selectedId = entry ? entry.id : ""
+    root.selectedPid = entry && entry.type === "process" ? entry.pid : 0
+  }
+
+  // Keep the selection on a row that is really in the list.
+  function ensureSelection() {
+    if (!root.findEntry(root.selectedId)) root.select(root.rows[0])
+  }
+
+  // A new search, filter or sort order starts from the top.
+  function showFromTop() {
+    Qt.callLater(function() {
+      root.ensureSelection()
+      processList.positionViewAtBeginning()
+    })
+  }
+  onQueryChanged: showFromTop()
+  onKindChanged: showFromTop()
+
   function setGroupOpen(key, open) {
     var next = []
     var current = root.expandedKeys || []
@@ -191,21 +231,13 @@ Item {
     root.actionError = ""
     root.query = ""
     searchField.text = ""
-    if (root.rows.length > 0) {
-      root.selectedId = root.rows[0].id
-      root.selectedPid = root.rows[0].type === "process" ? root.rows[0].pid : 0
-    }
+    root.select(root.rows[0])
+    root.showFromTop()
     if (root.service) {
       root.service.detail = true
       root.service.poll()
     }
-    Qt.callLater(function() {
-      keyHost.forceActiveFocus()
-      if (!root.selectedId && root.rows.length > 0) {
-        root.selectedId = root.rows[0].id
-        root.selectedPid = root.rows[0].type === "process" ? root.rows[0].pid : 0
-      }
-    })
+    Qt.callLater(function() { keyHost.forceActiveFocus() })
   }
 
   function close() {
@@ -226,6 +258,7 @@ Item {
       root.sortKey = key
       root.sortDesc = key === "name" || key === "status" || key === "user" ? false : true
     }
+    root.showFromTop()
   }
 
   function moveSelection(delta) {
@@ -238,8 +271,7 @@ Item {
     }
     if (!found) idx = delta > 0 ? 0 : list.length - 1
     else idx = Math.max(0, Math.min(list.length - 1, idx + delta))
-    root.selectedId = list[idx].id
-    root.selectedPid = list[idx].type === "process" ? list[idx].pid : 0
+    root.select(list[idx])
     processList.positionViewAtIndex(idx, ListView.Contain)
   }
 
@@ -247,8 +279,7 @@ Item {
     var list = root.rows
     if (!list.length) return
     var idx = Math.max(0, Math.min(list.length - 1, targetIdx))
-    root.selectedId = list[idx].id
-    root.selectedPid = list[idx].type === "process" ? list[idx].pid : 0
+    root.select(list[idx])
     processList.positionViewAtIndex(idx, ListView.Contain)
   }
 
@@ -327,18 +358,7 @@ Item {
     target: root.service
     function onEndRevisionChanged() { root.onEndFinished() }
     function onRevisionChanged() {
-      if (root.selectedId && !root.findEntry(root.selectedId)) {
-        if (root.rows.length > 0) {
-          root.selectedId = root.rows[0].id
-          root.selectedPid = root.rows[0].type === "process" ? root.rows[0].pid : 0
-        } else {
-          root.selectedId = ""
-          root.selectedPid = 0
-        }
-      } else if (!root.selectedId && root.rows.length > 0) {
-        root.selectedId = root.rows[0].id
-        root.selectedPid = root.rows[0].type === "process" ? root.rows[0].pid : 0
-      }
+      root.ensureSelection()
       if (root.armedPid && !root.findProcess(root.armedPid)) {
         root.armedPid = 0
         root.armedStart = -1
@@ -405,6 +425,39 @@ Item {
       radius: parent.radius
       color: meter.ink
       Behavior on width { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+    }
+  }
+
+  // An app's icon, or its first letter when it has none.
+  component AppMark: Item {
+    id: mark
+    property string source: ""
+    property string name: ""
+    property bool dimmed: false
+    opacity: mark.dimmed ? 0.5 : 1
+    Image {
+      id: markImage
+      anchors.fill: parent
+      source: mark.source
+      sourceSize.width: Math.round(mark.width * 2)
+      sourceSize.height: Math.round(mark.height * 2)
+      fillMode: Image.PreserveAspectFit
+      asynchronous: true
+    }
+    Rectangle {
+      anchors.fill: parent
+      visible: markImage.status !== Image.Ready
+      radius: root.softRadius
+      color: Util.alpha(root.foreground, 0.07)
+      Text {
+        textFormat: Text.PlainText
+        anchors.centerIn: parent
+        text: root.initial(mark.name)
+        color: root.muted
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+      }
     }
   }
 
@@ -493,12 +546,11 @@ Item {
       Text {
         textFormat: Text.PlainText
         anchors.verticalCenter: parent.verticalCenter
-        text: head.text.toUpperCase()
+        text: head.text
         color: head.active ? root.accent : (headMouse.containsMouse ? root.foreground : root.muted)
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         font.bold: head.active
-        font.letterSpacing: Style.space(1)
       }
       Glyph {
         anchors.verticalCenter: parent.verticalCenter
@@ -555,11 +607,10 @@ Item {
         Text {
           textFormat: Text.PlainText
           anchors.verticalCenter: parent.verticalCenter
-          text: vital.label.toUpperCase()
+          text: vital.label
           color: root.muted
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
-          font.letterSpacing: Style.space(1)
         }
       }
       Text {
@@ -932,11 +983,20 @@ Item {
         anchors.rightMargin: card.contentRightInset
         anchors.bottomMargin: card.contentBottomInset
         anchors.leftMargin: card.contentLeftInset
-        focus: root.opened && !searchField.activeFocus
+        // Not bound to the search field's focus: that binding took the keyboard
+        // back the moment "/" or Tab had moved it there.
+        focus: true
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
           if (root.confirmOpen) {
             event.accepted = confirm.handleKey(event)
+            return
+          }
+          // Keys reach this handler before the search field. While someone is
+          // typing, only paging belongs to the list: a "t" in a search must
+          // never ask to end the selected task.
+          if (searchField.activeFocus && event.key !== Qt.Key_PageUp && event.key !== Qt.Key_PageDown) {
+            event.accepted = false
             return
           }
           if (event.key === Qt.Key_Escape) {
@@ -975,7 +1035,8 @@ Item {
             searchField.forceActiveFocus()
             event.accepted = true
           } else if (event.key === Qt.Key_T || event.text === "t" || event.text === "T" || event.key === Qt.Key_Delete) {
-            if (root.canEnd) {
+            // Only where the selected task can be seen.
+            if (root.canEnd && root.tab === "processes") {
               root.askEnd(root.canForce ? "KILL" : "TERM")
               event.accepted = true
             }
@@ -999,7 +1060,6 @@ Item {
             id: hero
             title: "Task Manager"
             meta: root.subtitle
-            detail: root.tab === "startup" ? root.startupEnabled + " enabled" : ""
             foreground: root.foreground
             fontFamily: root.fontFamily
 
@@ -1094,11 +1154,13 @@ Item {
           }
         }
 
-        // ── Summary: one card per resource, shown on every tab ──
+        // ── Summary: one card per resource, above the process list. The
+        // Performance tab gives the same figures with their charts. ──
         // Columns follow the width (five across when there is room), and the
         // qualified reads keep the process table's `columns` id out of the way.
         Grid {
           id: vitalGrid
+          visible: root.tab === "processes"
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.top: header.bottom
@@ -1166,7 +1228,7 @@ Item {
           id: body
           anchors.left: parent.left
           anchors.right: parent.right
-          anchors.top: vitalGrid.bottom
+          anchors.top: vitalGrid.visible ? vitalGrid.bottom : header.bottom
           anchors.bottom: root.tab === "processes" ? footer.top : parent.bottom
           anchors.topMargin: root.gap + Style.spacing.sm
           anchors.bottomMargin: root.tab === "processes" ? root.gap : 0
@@ -1266,13 +1328,13 @@ Item {
                 anchors.rightMargin: Style.spacing.xl
                 spacing: root.colGap
 
-                Head { key: "name"; text: "Name"; width: root.colW(0.30) }
-                Head { key: "status"; text: "Status"; width: root.colW(0.12) }
+                Head { key: "name"; text: "Name"; width: root.colW(0.39) }
+                Head { key: "status"; text: "Status"; width: root.colW(0.10) }
                 Head { key: "cpu"; text: "CPU"; alignRight: true; width: root.colW(0.10) }
-                Head { key: "gpu"; text: "GPU"; alignRight: true; width: root.colW(0.15) }
-                Head { key: "memBytes"; text: "Memory"; alignRight: true; width: root.colW(0.13) }
-                Head { key: "pid"; text: "PID"; alignRight: true; width: root.colW(0.09) }
-                Head { key: "user"; text: "User"; inset: Style.spacing.xl; width: root.colW(0.11) }
+                Head { key: "gpu"; text: "GPU"; alignRight: true; width: root.colW(0.11) }
+                Head { key: "memBytes"; text: "Memory"; alignRight: true; width: root.colW(0.12) }
+                Head { key: "pid"; text: "PID"; alignRight: true; width: root.colW(0.08) }
+                Head { key: "user"; text: "User"; inset: Style.spacing.xl; width: root.colW(0.10) }
               }
               Rectangle {
                 anchors.left: parent.left
@@ -1292,15 +1354,17 @@ Item {
               anchors.topMargin: Style.spacing.xs
               anchors.bottomMargin: Style.spacing.md
               clip: true
-              model: root.rows
+              // Row numbers, not the rows: the rows are new objects every two
+              // seconds, and a new list would send the view back to the top.
+              model: ScriptModel { values: root.rows.map(function(row, i) { return i }) }
               boundsBehavior: Flickable.StopAtBounds
               delegate: Item {
                 id: rowItem
-                required property var modelData
                 required property int index
-                readonly property bool isSel: modelData.id === root.selectedId
-                readonly property bool isGroup: modelData.type === "group"
-                readonly property bool isChild: !!modelData.depth
+                readonly property var entry: root.rows[index] || ({})
+                readonly property bool isSel: entry.id !== undefined && entry.id === root.selectedId
+                readonly property bool isGroup: entry.type === "group"
+                readonly property bool isChild: !!entry.depth
                 width: processList.width
                 height: root.listRowHeight
 
@@ -1330,95 +1394,100 @@ Item {
                   anchors.rightMargin: Style.spacing.xl
                   spacing: root.colGap
 
-                  // Name: chevron, avatar, name, group count
+                  // Name: chevron, icon, name, group count, window title
                   Item {
                     id: nameCell
-                    width: root.colW(0.30)
+                    width: root.colW(0.39)
                     height: parent.height
-                    Row {
-                      anchors.left: parent.left
-                      anchors.leftMargin: rowItem.isChild ? Style.space(20) : 0
+                    Glyph {
+                      id: chevron
                       anchors.verticalCenter: parent.verticalCenter
-                      spacing: Style.spacing.md
-                      Glyph {
-                        id: chevron
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: Style.space(10)
-                        text: rowItem.modelData.expandable ? "\uf105" : ""
-                        rotation: rowItem.modelData.expanded ? 90 : 0
-                        color: rowItem.isSel ? root.accent : root.muted
-                        font.pixelSize: Style.font.bodySmall
-                        Behavior on rotation { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
-                      }
-                      Rectangle {
-                        id: avatar
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: Style.space(rowItem.isChild ? 18 : 22)
-                        height: width
-                        radius: root.softRadius
-                        color: Util.alpha(rowItem.isChild ? root.foreground : root.accent, rowItem.isChild ? 0.07 : 0.16)
-                        Text {
-                          textFormat: Text.PlainText
-                          anchors.centerIn: parent
-                          text: root.initial(rowItem.modelData.name)
-                          color: rowItem.isChild ? root.muted : root.accent
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.caption
-                          font.bold: true
-                        }
-                      }
+                      width: Style.space(10)
+                      text: rowItem.entry.expandable ? "\uf105" : ""
+                      rotation: rowItem.entry.expanded ? 90 : 0
+                      color: rowItem.isSel ? root.accent : root.muted
+                      font.pixelSize: Style.font.bodySmall
+                    }
+                    AppMark {
+                      id: avatar
+                      visible: !rowItem.isChild
+                      anchors.left: chevron.right
+                      anchors.leftMargin: Style.spacing.md
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: Style.space(22)
+                      height: width
+                      name: rowItem.entry.label || ""
+                      source: rowItem.isChild ? "" : root.appIcon(rowItem.entry)
+                    }
+                    Text {
+                      id: nameLabel
+                      textFormat: Text.PlainText
+                      anchors.left: avatar.right
+                      anchors.leftMargin: Style.spacing.lg
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: Math.min(implicitWidth, parent.width - x - (countBadge.visible ? countBadge.width + Style.spacing.md : 0))
+                      text: rowItem.entry.label || ""
+                      color: rowItem.isChild ? Util.alpha(root.foreground, 0.8) : root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      font.bold: rowItem.isSel
+                      elide: Text.ElideRight
+                    }
+                    Rectangle {
+                      id: countBadge
+                      anchors.left: nameLabel.right
+                      anchors.leftMargin: Style.spacing.md
+                      anchors.verticalCenter: parent.verticalCenter
+                      visible: rowItem.isGroup && (rowItem.entry.count || 0) > 1
+                      height: Style.space(16)
+                      width: visible ? countText.implicitWidth + Style.spacing.md * 2 : 0
+                      radius: root.softRadius
+                      color: Util.alpha(root.foreground, 0.08)
                       Text {
                         textFormat: Text.PlainText
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: Math.max(0, nameCell.width - (rowItem.isChild ? Style.space(20) : 0)
-                          - chevron.width - avatar.width - Style.spacing.md * 2
-                          - (countBadge.visible ? countBadge.width + Style.spacing.md : 0))
-                        text: rowItem.modelData.name
-                        color: rowItem.isChild ? Qt.darker(root.foreground, 1.15) : root.foreground
+                        id: countText
+                        anchors.centerIn: parent
+                        text: rowItem.entry.count || ""
+                        color: root.muted
                         font.family: root.fontFamily
-                        font.pixelSize: Style.font.bodySmall
-                        font.bold: rowItem.isSel
-                        elide: Text.ElideRight
+                        font.pixelSize: Style.font.caption
                       }
-                      Rectangle {
-                        id: countBadge
-                        anchors.verticalCenter: parent.verticalCenter
-                        visible: rowItem.isGroup && (rowItem.modelData.count || 0) > 1
-                        height: Style.space(16)
-                        width: countText.implicitWidth + Style.spacing.md * 2
-                        radius: root.softRadius
-                        color: Util.alpha(root.foreground, 0.08)
-                        Text {
-                          textFormat: Text.PlainText
-                          id: countText
-                          anchors.centerIn: parent
-                          text: rowItem.modelData.count || ""
-                          color: root.muted
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.caption
-                        }
-                      }
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      anchors.left: countBadge.right
+                      anchors.leftMargin: countBadge.visible ? Style.spacing.md : 0
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      visible: width > Style.space(24)
+                      text: rowItem.isChild ? "" : rowItem.entry.windowTitle || ""
+                      color: root.muted
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      elide: Text.ElideRight
                     }
                   }
 
-                  // Status: dot + label
+                  // Status: only when it is not the usual sleeping
                   Item {
-                    width: root.colW(0.12)
+                    width: root.colW(0.10)
                     height: parent.height
                     Row {
                       anchors.verticalCenter: parent.verticalCenter
                       spacing: Style.spacing.md
+                      visible: statusLabel.text !== ""
                       Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         width: Style.space(7)
                         height: width
                         radius: width / 2
-                        color: root.stateColor(rowItem.modelData.state)
+                        color: root.stateColor(rowItem.entry.state)
                       }
                       Text {
                         textFormat: Text.PlainText
-                        text: rowItem.modelData.status
-                        color: rowItem.modelData.state === "R" ? root.accent : root.muted
+                        id: statusLabel
+                        text: TaskModel.statusText(rowItem.entry)
+                        color: root.stateColor(rowItem.entry.state)
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.bodySmall
                       }
@@ -1434,26 +1503,27 @@ Item {
                       textFormat: Text.PlainText
                       width: parent.width
                       horizontalAlignment: Text.AlignRight
-                      text: TaskModel.formatCpu(rowItem.modelData.cpu)
-                      color: (rowItem.modelData.cpu || 0) >= 50 ? root.heat(rowItem.modelData.cpu) : root.foreground
+                      text: TaskModel.formatCpu(rowItem.entry.cpu)
+                      color: (rowItem.entry.cpu || 0) >= 50 ? root.heat(rowItem.entry.cpu) : root.foreground
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.bodySmall
                     }
                     Meter {
                       width: Math.min(parent.width, Style.space(64))
                       x: parent.width - width
-                      value: root.cpuShare(rowItem.modelData.cpu)
-                      ink: root.heat(rowItem.modelData.cpu)
+                      value: root.cpuShare(rowItem.entry.cpu)
+                      opacity: value >= 1 ? 1 : 0
+                      ink: root.heat(rowItem.entry.cpu)
                     }
                   }
 
                   Text {
                     textFormat: Text.PlainText
-                    width: root.colW(0.15)
+                    width: root.colW(0.11)
                     height: parent.height
                     horizontalAlignment: Text.AlignRight
-                    text: root.gpuMemText(rowItem.modelData)
-                    color: (rowItem.modelData.gpuMemBytes || 0) > 0 ? root.foreground : root.muted
+                    text: root.gpuMemText(rowItem.entry)
+                    color: (rowItem.entry.gpuMemBytes || 0) > 0 ? root.foreground : root.muted
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
                     elide: Text.ElideRight
@@ -1462,14 +1532,14 @@ Item {
 
                   // Memory: value + share of total RAM, both right aligned
                   Column {
-                    width: root.colW(0.13)
+                    width: root.colW(0.12)
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Style.spacing.xs
                     Text {
                       textFormat: Text.PlainText
                       width: parent.width
                       horizontalAlignment: Text.AlignRight
-                      text: TaskModel.formatBytes(rowItem.modelData.memBytes)
+                      text: TaskModel.formatBytes(rowItem.entry.memBytes)
                       color: root.foreground
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.bodySmall
@@ -1477,17 +1547,18 @@ Item {
                     Meter {
                       width: Math.min(parent.width, Style.space(64))
                       x: parent.width - width
-                      value: root.memShare(rowItem.modelData.memBytes)
+                      value: root.memShare(rowItem.entry.memBytes)
+                      opacity: value >= 1 ? 1 : 0
                       ink: Util.alpha(root.accent, 0.75)
                     }
                   }
 
                   Text {
                     textFormat: Text.PlainText
-                    width: root.colW(0.09)
+                    width: root.colW(0.08)
                     height: parent.height
                     horizontalAlignment: Text.AlignRight
-                    text: rowItem.isGroup ? "" : rowItem.modelData.pid
+                    text: rowItem.isGroup ? "" : String(rowItem.entry.pid || "")
                     color: root.muted
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -1495,10 +1566,10 @@ Item {
                   }
                   Text {
                     textFormat: Text.PlainText
-                    width: root.colW(0.11)
+                    width: root.colW(0.10)
                     height: parent.height
                     leftPadding: Style.spacing.xl
-                    text: rowItem.modelData.user
+                    text: TaskModel.userText(rowItem.entry, root.me)
                     color: root.muted
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -1512,9 +1583,8 @@ Item {
                   anchors.fill: parent
                   hoverEnabled: true
                   onClicked: {
-                    root.selectedId = rowItem.modelData.id
-                    root.selectedPid = rowItem.modelData.type === "process" ? rowItem.modelData.pid : 0
-                    if (rowItem.modelData.expandable) root.toggleGroup(rowItem.modelData.groupKey)
+                    root.select(rowItem.entry)
+                    if (rowItem.entry.expandable) root.toggleGroup(rowItem.entry.groupKey)
                     keyHost.forceActiveFocus()
                   }
                 }
@@ -1580,12 +1650,7 @@ Item {
                   textFormat: Text.PlainText
                   width: parent.width - detailGlyph.width - parent.spacing
                   height: parent.height
-                  text: root.selected
-                    ? (root.selected.protectReason
-                        || ((root.selected.gpuNote ? root.selected.gpuNote + "  ·  " : "") + (root.selected.cmdline || root.selected.name)))
-                    : (root.selectedEntry && root.selectedEntry.type === "group"
-                       ? (root.selectedEntry.protectReason || (root.selectedEntry.count + " processes. End task to stop group."))
-                       : root.shownCount + " processes")
+                  text: root.selectedEntry ? TaskModel.describe(root.selectedEntry) : root.shownCount + " processes"
                   color: detailLine.isProtected ? root.danger : root.muted
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
@@ -1701,7 +1766,7 @@ Item {
             visible: root.tab === "startup"
             clip: true
             spacing: Style.spacing.md
-            model: root.startup
+            model: ScriptModel { values: root.startup.map(function(row, i) { return i }) }
             boundsBehavior: Flickable.StopAtBounds
             header: Item {
               width: ListView.view ? ListView.view.width : 0
@@ -1727,8 +1792,8 @@ Item {
             }
             delegate: Rectangle {
               id: startRow
-              required property var modelData
               required property int index
+              readonly property var entry: root.startup[index] || ({})
               width: ListView.view.width
               height: root.listRowHeight + Style.spacing.lg
               radius: root.innerRadius
@@ -1738,24 +1803,16 @@ Item {
 
               MouseArea { id: startMouse; anchors.fill: parent; hoverEnabled: true }
 
-              Rectangle {
+              AppMark {
                 id: startAvatar
                 anchors.left: parent.left
                 anchors.leftMargin: Style.spacing.xl
                 anchors.verticalCenter: parent.verticalCenter
                 width: Style.space(28)
                 height: width
-                radius: root.softRadius
-                color: Util.alpha(startRow.modelData.enabled ? root.accent : root.foreground, startRow.modelData.enabled ? 0.16 : 0.07)
-                Text {
-                  textFormat: Text.PlainText
-                  anchors.centerIn: parent
-                  text: root.initial(startRow.modelData.name)
-                  color: startRow.modelData.enabled ? root.accent : root.muted
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  font.bold: true
-                }
+                name: startRow.entry.name || ""
+                source: root.iconFile(startRow.entry.icon)
+                dimmed: !startRow.entry.enabled
               }
               Column {
                 anchors.left: startAvatar.right
@@ -1767,8 +1824,8 @@ Item {
                 Text {
                   textFormat: Text.PlainText
                   width: parent.width
-                  text: startRow.modelData.name
-                  color: startRow.modelData.enabled ? root.foreground : root.muted
+                  text: startRow.entry.name || ""
+                  color: startRow.entry.enabled ? root.foreground : root.muted
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
                   font.bold: true
@@ -1777,7 +1834,7 @@ Item {
                 Text {
                   textFormat: Text.PlainText
                   width: parent.width
-                  text: startRow.modelData.exec || startRow.modelData.file
+                  text: startRow.entry.exec || startRow.entry.file || ""
                   color: root.muted
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
@@ -1800,7 +1857,7 @@ Item {
                     textFormat: Text.PlainText
                     id: sourceText
                     anchors.centerIn: parent
-                    text: String(startRow.modelData.source || "").toUpperCase()
+                    text: String(startRow.entry.source || "").toUpperCase()
                     color: root.muted
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -1812,9 +1869,9 @@ Item {
                   height: Style.space(20)
                   width: stateRow.implicitWidth + Style.spacing.lg * 2
                   radius: root.softRadius
-                  color: startRow.modelData.enabled ? Util.alpha(root.accent, 0.16) : "transparent"
+                  color: startRow.entry.enabled ? Util.alpha(root.accent, 0.16) : "transparent"
                   border.width: 1
-                  border.color: startRow.modelData.enabled ? Util.alpha(root.accent, 0.45) : root.hairline
+                  border.color: startRow.entry.enabled ? Util.alpha(root.accent, 0.45) : root.hairline
                   Row {
                     id: stateRow
                     anchors.centerIn: parent
@@ -1822,12 +1879,12 @@ Item {
                     Rectangle {
                       anchors.verticalCenter: parent.verticalCenter
                       width: Style.space(6); height: width; radius: width / 2
-                      color: startRow.modelData.enabled ? root.accent : root.muted
+                      color: startRow.entry.enabled ? root.accent : root.muted
                     }
                     Text {
                       textFormat: Text.PlainText
-                      text: startRow.modelData.enabled ? "Enabled" : "Disabled"
-                      color: startRow.modelData.enabled ? root.accent : root.muted
+                      text: startRow.entry.enabled ? "Enabled" : "Disabled"
+                      color: startRow.entry.enabled ? root.accent : root.muted
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                     }

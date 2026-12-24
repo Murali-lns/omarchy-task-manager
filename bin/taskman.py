@@ -62,6 +62,7 @@ STATE_LABELS = {
 PARTITION_RE = re.compile(r"^(?:sd|vd|hd|xvd)[a-z]+\d+$|p\d+$")
 SKIP_DISK_PREFIX = ("loop", "ram", "fd", "dm-", "zram", "sr")
 CARD_RE = re.compile(r"^card\d+$")
+ICON_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,119}")
 GPU_LIMIT = 8
 NVIDIA_SMI = "/usr/bin/nvidia-smi"
 HYPRCTL = "/usr/bin/hyprctl"
@@ -620,7 +621,13 @@ def parse_desktop(text: str, source: str, file_name: str) -> dict | None:
         "controls_enabled": "Hidden" in fields or "X-GNOME-Autostart-enabled" in fields,
         "source": source,
         "file": clean_label(file_name, 120),
+        "icon": icon_name(fields.get("Icon", "")),
     }
+
+
+def icon_name(value: str) -> str:
+    """A theme icon name, or nothing: a path or URL here is never passed on."""
+    return value if ICON_NAME_RE.fullmatch(value) else ""
 
 
 def merge_autostart(system_entries: list, user_entries: list) -> list:
@@ -637,6 +644,8 @@ def merge_autostart(system_entries: list, user_entries: list) -> list:
             current["name"] = user["name"]
         if user["exec"]:
             current["exec"] = user["exec"]
+        if user["icon"]:
+            current["icon"] = user["icon"]
         if user["controls_enabled"]:
             current["enabled"] = user["enabled"]
         current["source"] = "user"
@@ -648,6 +657,7 @@ def merge_autostart(system_entries: list, user_entries: list) -> list:
             "enabled": bool(entry["enabled"]),
             "source": entry["source"],
             "file": entry["file"],
+            "icon": entry["icon"],
         })
     rows.sort(key=lambda row: row["name"].lower())
     return rows
@@ -669,19 +679,24 @@ def protection_reason(pid: int, comm: str, state: str, flags: int, uid, my_uid: 
     return ""
 
 
-def window_titles(clients) -> dict:
-    titles = {}
-    if not isinstance(clients, list):
-        return titles
-    for client in clients:
+def valid_clients(clients):
+    for client in clients if isinstance(clients, list) else []:
         if not isinstance(client, dict):
             continue
         pid = client.get("pid")
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
             continue
-        title = client.get("title") or client.get("class") or ""
-        titles[pid] = clean_label(title, 160)
-    return titles
+        yield pid, client
+
+
+def window_titles(clients) -> dict:
+    return {pid: clean_label(client.get("title") or client.get("class") or "", 160)
+            for pid, client in valid_clients(clients)}
+
+
+def window_classes(clients) -> dict:
+    """The window class names the app, which is how the overlay finds its icon."""
+    return {pid: clean_label(client.get("class") or "", 120) for pid, client in valid_clients(clients)}
 
 
 def user_name(uid, cache: dict) -> str:
@@ -1117,7 +1132,7 @@ def process_gpu_fields(item: dict, previous: dict, elapsed, nvidia: dict) -> dic
     }
 
 
-def build_processes(found: dict, prev_procs: dict, delta_total, titles: dict, my_uid: int, elapsed=None, nvidia_procs=None) -> list:
+def build_processes(found: dict, prev_procs: dict, delta_total, titles: dict, my_uid: int, elapsed=None, nvidia_procs=None, classes=None) -> list:
     names = {}
     rows = []
     for pid, item in found.items():
@@ -1143,6 +1158,7 @@ def build_processes(found: dict, prev_procs: dict, delta_total, titles: dict, my
             "status": STATE_LABELS.get(parsed["state"], parsed["state"] or "Unknown"),
             "kind": "app" if pid in titles else "background",
             "windowTitle": title,
+            "windowClass": (classes or {}).get(pid, ""),
             "protected": bool(reason),
             "protectReason": reason,
             "starttime": parsed["starttime"],
@@ -1182,7 +1198,7 @@ def elapsed_since(prev: dict, mono: float):
 
 
 def collect_snapshot(proc_root: Path, state_path: Path, detail: bool, titles: dict, autostart: list,
-                     my_uid: int, mono: float, sleeper, gpus=None, nvidia_procs=None) -> dict:
+                     my_uid: int, mono: float, sleeper, gpus=None, nvidia_procs=None, classes=None) -> dict:
     """Compare this sample with the previous one. Opening the process list
     without a process baseline takes a short second sample in-process so the
     first view is not stuck on an empty CPU column."""
@@ -1208,7 +1224,7 @@ def collect_snapshot(proc_root: Path, state_path: Path, detail: bool, titles: di
     if detail and elapsed is not None and 0 < elapsed <= STALE_SECONDS:
         delta_total = sample["total"] - int(compared.get("total") or 0)
     prev_procs = compared.get("procs") if isinstance(compared.get("procs"), dict) else {}
-    processes = build_processes(procs, prev_procs, delta_total, titles, my_uid, elapsed, nvidia_procs) if detail else []
+    processes = build_processes(procs, prev_procs, delta_total, titles, my_uid, elapsed, nvidia_procs, classes) if detail else []
     for row in processes:
         row["memPercent"] = round(row["memBytes"] / host["memTotal"] * 100, 1) if host["memTotal"] else 0.0
     save_state(state_path, state_from_sample(sample, procs, detail, now))
@@ -1249,16 +1265,13 @@ def read_autostart(user_dir: Path, system_dir: Path) -> list:
     return merge_autostart(load_dir(system_dir, "system"), load_dir(user_dir, "user"))
 
 
-def read_windows(runner) -> dict:
+def read_windows(runner) -> tuple[dict, dict]:
+    """Titles and classes by PID; both empty when the compositor cannot say."""
     try:
-        raw = runner()
-    except (OSError, TimeoutError):
-        return {}
-    try:
-        payload = json.loads(raw or "")
-    except json.JSONDecodeError:
-        return {}
-    return window_titles(payload)
+        payload = json.loads(runner() or "")
+    except (OSError, TimeoutError, json.JSONDecodeError):
+        return {}, {}
+    return window_titles(payload), window_classes(payload)
 
 
 def evaluate_end(pid, expected_start, signal_name: str, live: dict | None, my_uid: int) -> str | None:
@@ -1416,7 +1429,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def snapshot_command(detail: bool, proc_root: Path, state_path: Path) -> int:
     live_root = str(proc_root) == "/proc"
-    titles = read_windows(default_window_runner) if detail and live_root else {}
+    titles, classes = read_windows(default_window_runner) if detail and live_root else ({}, {})
     autostart = []
     if detail and live_root:
         autostart = read_autostart(
@@ -1446,6 +1459,7 @@ def snapshot_command(detail: bool, proc_root: Path, state_path: Path) -> int:
         time.sleep,
         gpus,
         nvidia_procs,
+        classes,
     )
     return emit(payload)
 

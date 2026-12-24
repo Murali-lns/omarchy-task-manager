@@ -40,17 +40,18 @@ omarchy plugin update io.github.murali-lns.task-manager
 - Bar icon (chart, not a CPU readout): left click toggles the overlay. The tooltip shows CPU, GPU memory when a local card reports it, and memory.
 - `Super+Delete` opens it, when that shortcut is bound on your machine.
 - `omarchy-shell shell toggle io.github.murali-lns.task-manager`
-- **Processes** — same-name processes collapse into one row. The arrow, or a click on that row, expands the group. The GPU column is memory held on a card, not a busy percent, so clicking GPU sorts the largest holders first.
+- **Processes** — same-name processes collapse into one row, with the app's own icon when it has one. The arrow, or a click on that row, expands the group, and each member shows what sets it apart: its window, its role (such as `renderer`), or the script it runs. Status and User are filled in only when a process is not simply asleep or not yours; the line under the list gives both for the selected row. The GPU column is memory held on a card, not a busy percent, so clicking GPU sorts the largest holders first.
 - **End task** asks the target process, or every live target in a grouped row, to quit (`SIGTERM`) after a confirm. **Force end** appears only after that ask, and only while the same start times are still alive (`SIGKILL`). Session-critical processes, other users, kernel threads, and PID 1 cannot be ended. A recycled PID is refused.
-- **Performance** — CPU, each local GPU, memory, disk, and network. A GPU card leads with VRAM held. Busy percent stays in the subtitle.
+- **Performance** — the figures from the cards above the process list, with their charts: CPU, each local GPU, memory, disk, and network. A GPU card leads with VRAM held. Busy percent stays in the subtitle.
 - **Startup** — XDG autostart, read only. A user `Hidden=true` overrides the system entry of the same name.
-- `Escape` closes the confirm, or the overlay. `Delete` or `t` asks to end the selected task. `Up`/`Down` (or `k`/`j`) navigates rows, `Right`/`Left` (or `h`/`l`) or `Space`/`Enter` expands and collapses groups, and `/` focuses search.
+- `Escape` closes the confirm, or the overlay. `Delete` or `t` asks to end the selected task. `Up`/`Down` (or `k`/`j`) navigates rows, `Right`/`Left` (or `h`/`l`) or `Space`/`Enter` expands and collapses groups, and `/` or `Tab` focuses search. While the search field has the keyboard, letters only type: they cannot end a task.
 
 ## Permissions and data
 
 The plugin runs with the signed-in user's ordinary desktop permissions.
 
 - It reads `/proc`, `/sys`, and XDG autostart desktop files. Autostart is read only.
+- App icons come from the icon theme and installed desktop entries, matched by window class. An autostart entry's icon is used only when it is a plain icon name, never a path or address.
 - Window titles, process names, and command lines come from other applications. They are shown as plain text on one line, with control and bidirectional characters removed and the length capped, so a crafted title renders literally and cannot load remote content.
 - It writes only its own sample file, `~/.local/state/omarchy/task-manager/sample.json`, mode `0600`, so CPU and disk rates can be computed between polls.
 - It does not write `shell.json`, Hyprland config, or any other user configuration.

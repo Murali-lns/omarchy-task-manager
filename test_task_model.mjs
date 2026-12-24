@@ -125,3 +125,46 @@ test("a hostile window title stays literal and bounded in a row", () => {
   assert.equal(capped[0].windowTitle.length, 160)
   assert.ok(capped[0].name.length <= 200)
 })
+
+const member = (over) => ({ pid: 1, name: "app", user: "me", status: "Sleeping", state: "S", kind: "background",
+  cpu: 0, memBytes: 1, windowTitle: "", windowClass: "", cmdline: "app", starttime: 1, ...over })
+
+test("the list prints only unusual states and other people's processes", () => {
+  assert.equal(TaskModel.statusText(member()), "")
+  assert.equal(TaskModel.statusText(member({ state: "I", status: "Idle" })), "")
+  assert.equal(TaskModel.statusText(member({ state: "Z", status: "Zombie" })), "Zombie")
+  assert.equal(TaskModel.statusText(member({ state: "R", status: "Running" })), "Running")
+  assert.equal(TaskModel.userText(member(), "me"), "")
+  assert.equal(TaskModel.userText(member({ user: "root" }), "me"), "root")
+  assert.equal(TaskModel.userText(member(), ""), "me", "an unknown signed-in user hides nothing")
+  assert.equal(TaskModel.userText({ user: "—" }, "me"), "mixed")
+})
+
+test("the detail line still gives what the row leaves out", () => {
+  const [row] = TaskModel.visibleRows([member({ cmdline: "/usr/bin/app --x", gpuNote: "NVIDIA 230 MB" })], "", "all", "cpu", true, [])
+  assert.equal(TaskModel.describe(row), "Sleeping  ·  me  ·  NVIDIA 230 MB  ·  /usr/bin/app --x")
+  assert.equal(TaskModel.describe({ ...row, protectReason: "Session-critical." }), "Session-critical.")
+  const group = (second) => TaskModel.visibleRows([member(), member({ pid: 2, ...second })], "", "all", "cpu", true, [])[0]
+  assert.equal(TaskModel.describe(group({})), "2 processes  ·  End task stops all of them")
+  assert.equal(TaskModel.describe(group({ protected: true })), "2 processes  ·  End task stops 1 of them")
+})
+
+test("members of a group are told apart", () => {
+  assert.equal(TaskModel.childLabel(member({ windowTitle: "Docs" })), "Docs")
+  assert.equal(TaskModel.childLabel(member({ cmdline: "/opt/brave --lang=en --type=renderer" })), "renderer")
+  assert.equal(TaskModel.childLabel(member({ cmdline: "/usr/bin/python3 -I /srv/jobs/mail.py --once" })), "mail.py")
+  assert.equal(TaskModel.childLabel(member({ cmdline: "app --flag" })), "app")
+  assert.equal(TaskModel.childLabel(member({ cmdline: "" })), "app")
+})
+
+test("a group shows its window's class and never hides a stuck member", () => {
+  const rows = TaskModel.visibleRows([
+    member({ cpu: 5 }), member({ pid: 2, state: "T", status: "Stopped" }),
+    member({ pid: 3, kind: "app", windowTitle: "Docs", windowClass: "org.app" })
+  ], "", "all", "cpu", true, ["app"])
+  assert.equal(rows[0].status, "Stopped")
+  assert.equal(rows[0].windowClass, "org.app")
+  assert.equal(rows[0].label, "app")
+  assert.equal(rows[0].windowTitle, "Docs")
+  assert.equal(rows.length, 4)
+})

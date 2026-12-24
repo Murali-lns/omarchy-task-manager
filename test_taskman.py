@@ -88,7 +88,16 @@ class ParserTests(unittest.TestCase):
             "enabled": False,
             "source": "user",
             "file": "print-applet.desktop",
+            "icon": "",
         }])
+
+    def test_autostart_icon_is_a_theme_name_and_never_a_path(self):
+        def icon(value):
+            return taskman.parse_desktop(f"[Desktop Entry]\nName=A\nIcon={value}\n", "user", "a.desktop")["icon"]
+        self.assertEqual(icon("org.telegram.desktop"), "org.telegram.desktop")
+        for hostile in ("/etc/passwd", "file:///tmp/x.png", "https://example.com/x.png", "../x", "a" * 200):
+            with self.subTest(icon=hostile):
+                self.assertEqual(icon(hostile), "")
 
     def test_protection_refuses_init_kernel_other_user_and_session(self):
         self.assertIn("init", taskman.protection_reason(1, "systemd", "S", 0, 0, 1000))
@@ -514,6 +523,15 @@ class UntrustedTextTests(unittest.TestCase):
         self.assertEqual(titles[7], "kitty")
         self.assertEqual(len(titles[8]), 160)
 
+    def test_window_classes_come_from_valid_clients_only(self):
+        clients = [{"pid": 7, "class": "kitty", "title": "shell"}, {"pid": 8, "title": "x"},
+                   {"pid": 9, "class": "k" * 500}, {"pid": 1, "class": "init"}, "not a client"]
+        classes = taskman.window_classes(clients)
+        self.assertEqual((classes[7], classes[8], len(classes[9])), ("kitty", "", 120))
+        self.assertNotIn(1, classes)
+        self.assertEqual(taskman.read_windows(lambda: "not json"), ({}, {}))
+        self.assertEqual(taskman.read_windows(lambda: '[{"pid": 7, "class": "kitty"}]'), ({7: "kitty"}, {7: "kitty"}))
+
     def test_window_titles_skip_invalid_entries(self):
         titles = taskman.window_titles([
             {"pid": 1, "title": "init"},
@@ -589,17 +607,29 @@ class OverlaySinkTests(unittest.TestCase):
 
     def test_window_title_sink_is_plain_text(self):
         source = (self.ROOT / "Overlay.qml").read_text()
-        blocks = [block for _, block in self.text_blocks(source) if "rowItem.modelData.name" in block]
-        self.assertTrue(blocks, "process name Text not found")
+        blocks = [block for _, block in self.text_blocks(source) if "rowItem.entry.label" in block or "rowItem.entry.windowTitle" in block]
+        self.assertEqual(len(blocks), 2, "process name and window title Texts not found")
         for block in blocks:
             self.assertIn("textFormat: Text.PlainText", block)
 
     def test_command_line_sink_is_plain_text(self):
         source = (self.ROOT / "Overlay.qml").read_text()
-        blocks = [block for _, block in self.text_blocks(source) if "selected.cmdline" in block]
+        blocks = [block for _, block in self.text_blocks(source) if "TaskModel.describe(" in block]
         self.assertTrue(blocks, "detail line Text not found")
         for block in blocks:
             self.assertIn("textFormat: Text.PlainText", block)
+
+
+class SearchFocusTests(unittest.TestCase):
+    """Typing in the search field must never reach the list's shortcuts."""
+
+    def test_search_keeps_the_keyboard_and_letters_cannot_end_a_task(self):
+        source = (Path(__file__).resolve().parent / "Overlay.qml").read_text()
+        self.assertNotIn("focus: root.opened && !searchField.activeFocus", source)
+        handler = source[source.index("Keys.onPressed: function(event) {"):]
+        guard = handler.index("if (searchField.activeFocus && ")
+        self.assertLess(guard, handler.index("root.askEnd("))
+        self.assertLess(guard, handler.index("root.dismiss()"))
 
 
 class PollCostTests(unittest.TestCase):

@@ -141,6 +141,47 @@ function groupKey(row) {
   return "pid:" + String(row && row.pid)
 }
 
+// Nearly every process is asleep and yours, so saying so on every row buries
+// the few that are not. The list prints only the exceptions; the detail line
+// under it still gives both facts for the selected row.
+function isQuiet(state) { return !state || state === "S" || state === "I" }
+
+function statusText(row) { return row && !isQuiet(row.state) ? String(row.status || "") : "" }
+
+function userText(row, me) {
+  var user = String(row && row.user || "")
+  if (user === "—") return "mixed"
+  return me && user === me ? "" : user
+}
+
+// What tells one member of a group from the next, since they share a name: its
+// window, a browser-style --type, or the script it was started with.
+function childLabel(row) {
+  var name = baseName(row) || String(row && row.name || "?")
+  if (row && row.windowTitle) return cleanLabel(row.windowTitle, 160)
+  var words = String(row && row.cmdline || "").split(" ").slice(1)
+  for (var i = 0; i < words.length; i++) {
+    if (words[i].indexOf("--type=") === 0 && words[i].length > 7) return cleanLabel(words[i].slice(7), 80)
+  }
+  for (var w = 0; w < words.length; w++) {
+    if (words[w] === "" || words[w].charAt(0) === "-") continue
+    var base = words[w].replace(/\/+$/, "").split("/").pop()
+    if (base) return cleanLabel(base, 80)
+  }
+  return cleanLabel(name, 80)
+}
+
+// "Sleeping  ·  alpha  ·  NVIDIA 230 MB  ·  /usr/bin/thing --flag"
+function describe(row) {
+  if (!row) return ""
+  if (row.protectReason) return row.protectReason
+  if (row.type === "group") {
+    var all = (row.targets || []).length === row.count
+    return row.count + " processes  ·  End task stops " + (all ? "all of them" : (row.targets || []).length + " of them")
+  }
+  return [row.status, row.user, row.gpuNote, row.cmdline || row.name].filter(function(part) { return !!part }).join("  ·  ")
+}
+
 function round1(value) {
   return Math.round(value * 10) / 10
 }
@@ -154,6 +195,7 @@ function summarize(items) {
   var user = items[0] ? items[0].user : ""
   var sameUser = true
   var titled = null
+  var odd = null
   var lead = items[0]
   var minPid = items[0] ? items[0].pid : 0
   for (var i = 0; i < items.length; i++) {
@@ -163,6 +205,7 @@ function summarize(items) {
     mem += Number(item.memBytes) || 0
     gpuMem += Number(item.gpuMemBytes) || 0
     if (item.state === "R") running = true
+    else if (!odd && !isQuiet(item.state)) odd = item
     if (item.user !== user) sameUser = false
     if (item.windowTitle && !titled) titled = item
     if (lead && typeof item.cpu === "number" && (typeof lead.cpu !== "number" || item.cpu > lead.cpu)) lead = item
@@ -178,8 +221,12 @@ function summarize(items) {
     gpuKnown: gpu !== null,
     gpuMemBytes: gpuMem,
     memBytes: mem,
-    status: running ? "Running" : (items[0].status || ""),
-    state: running ? "R" : (items[0].state || ""),
+    // A stopped or zombie member must not hide behind sleeping siblings.
+    status: running ? "Running" : ((odd || items[0]).status || ""),
+    state: running ? "R" : ((odd || items[0]).state || ""),
+    label: baseName(titleSource) || String(titleSource && titleSource.name || "?"),
+    windowTitle: titled ? cleanLabel(titled.windowTitle, 160) : "",
+    windowClass: titled ? String(titled.windowClass || "") : "",
     user: sameUser ? user : "—",
     name: title,
     pid: minPid
@@ -198,6 +245,8 @@ function processEntry(row, depth, grouped) {
     depth: depth,
     groupKey: groupKey(row),
     name: name,
+    label: grouped ? childLabel(row) : cleanLabel(baseName(row) || String(row.name || "?"), 80),
+    windowClass: String(row.windowClass || ""),
     status: row.status || "",
     state: row.state || "",
     cpu: row.cpu,
@@ -286,6 +335,8 @@ function visibleRows(processes, query, kind, sortKey, sortDesc, expanded) {
       depth: 0,
       groupKey: group.key,
       name: group.summary.name,
+      label: cleanLabel(group.summary.label, 80),
+      windowClass: group.summary.windowClass,
       status: group.summary.status,
       state: group.summary.state,
       cpu: group.summary.cpu,
@@ -296,7 +347,7 @@ function visibleRows(processes, query, kind, sortKey, sortDesc, expanded) {
       memBytes: group.summary.memBytes,
       pid: 0,
       user: group.summary.user,
-      windowTitle: "",
+      windowTitle: group.summary.windowTitle,
       cmdline: "",
       protected: allProtected,
       protectReason: allProtected ? (protectReason || "Protected processes.") : "",
@@ -332,6 +383,10 @@ if (typeof module !== "undefined" && module.exports) {
     formatUptime: formatUptime,
     matches: matches,
     visibleRows: visibleRows,
+    statusText: statusText,
+    userText: userText,
+    childLabel: childLabel,
+    describe: describe,
     matchCount: matchCount
   }
 }
